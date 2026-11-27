@@ -1520,9 +1520,27 @@ const CMP_ST = {
   ok: ['OK', 'ok', 4], excesso: ['Excesso', 'outro', 5], semgiro: ['Sem giro', 'gray', 6]
 };
 S.estq = null;
-S.cmpCfg = {fornecedores: [], porGrupo: {}, porProduto: {}, params: {...CMP_DEF}};
+// prodCfg[produto] = {f: id do fornecedor ('' = o do grupo), seg: dias de segurança ('' = o do fornecedor)}
+// pagamento[produto] = {st: 'pago' | 'parcial' | 'nao', pct: % já pago quando parcial}
+S.cmpCfg = {fornecedores: [], porGrupo: {}, prodCfg: {}, pagamento: {}, params: {...CMP_DEF}};
+function cfgComprasDe(c){
+  const prodCfg = {...(c.prodCfg || {})};
+  for (const [p, f] of Object.entries(c.porProduto || {})) if (!prodCfg[p]) prodCfg[p] = {f, seg: ''}; // formato antigo
+  return {fornecedores: c.fornecedores || [], porGrupo: c.porGrupo || {}, prodCfg, pagamento: c.pagamento || {}, params: {...CMP_DEF, ...(c.params || {})}};
+}
+const PAG = {'': 'Não informado', pago: 'Pago 100%', parcial: 'Parcial', nao: 'Não pago'};
+const pctPago = k => { const p = S.cmpCfg.pagamento[k]; return !p ? null : p.st === 'pago' ? 100 : p.st === 'nao' ? 0 : p.st === 'parcial' ? Math.min(100, Math.max(0, +p.pct || 0)) : null; };
+let _cfgTimer = null;
+async function salvarCfgCompras(msgOk){
+  const cfg = S.cmpCfg;
+  cfg.fornecedores = cfg.fornecedores.map(f => ({...f, nome: (f.nome || '').trim() || 'Fornecedor sem nome', prazo: +f.prazo || 0, seg: f.seg === '' || f.seg == null ? '' : Math.max(0, +f.seg)}));
+  const meta = {tipo: 'compras_cfg', enviadoPor: S.email, enviadoEm: new Date().toISOString()};
+  await S.store.saveArquivo('COMPRAS_CFG', meta, cfg); S.cmpCfgMeta = meta; S.cmpSujo = false;
+  if (msgOk) toast(msgOk);
+}
+function salvarCfgDepois(msgOk){ clearTimeout(_cfgTimer); _cfgTimer = setTimeout(() => salvarCfgCompras(msgOk).catch(e => toast(erroFirebase(e))), 700); }
 S.cmpCfgMeta = null; S.cmpSujo = false;
-S.cmpView = 'compra'; S.cmpForn = ''; S.cmpGrupo = ''; S.cmpBusca = ''; S.cmpNivel = 'todos'; S.cmpCurva = ''; S.cmpTend = '';
+S.cmpView = 'compra'; S.cmpPag = ''; S.cmpForn = ''; S.cmpGrupo = ''; S.cmpBusca = ''; S.cmpNivel = 'todos'; S.cmpCurva = ''; S.cmpTend = '';
 S.cmpSort = {compra: {k: 'st', dir: 1}, excesso: {k: 'exc', dir: -1}, tend: {k: 'fat', dir: -1}};
 
 const cmpParam = k => { const v = S.cmpCfg.params?.[k]; return v == null || v === '' || isNaN(v) ? CMP_DEF[k] : +v; };
@@ -1541,10 +1559,10 @@ function calcCompras(){
     const k = normProd(r.p); (q[k] ||= {})[m] = (q[k][m] || 0) + r.q; (v[k] ||= {})[m] = (v[k][m] || 0) + r.val;
   }
   const fator = Object.fromEntries(meses.map(m => [m, fatorMes(m)]));
+  // só entram os produtos do Relatório de Análise de Estoque (os ativos)
   const est = S.estq?.q || {};
-  const nomes = new Set([...Object.keys(est), ...Object.keys(q).filter(k => ult12.some(m => q[k][m]))]);
   const out = [];
-  for (const k of nomes) {
+  for (const k of Object.keys(est)) {
     const qm = q[k] || {}, e = est[k];
     const serie = m => (qm[m] || 0) * fator[m];
     const base = baseMs.map(serie), nz = base.filter(x => x > 0);
@@ -1555,15 +1573,18 @@ function calcCompras(){
     const fat = ult12.reduce((s, m) => s + ((v[k] || {})[m] || 0), 0);
     const ultima = [...meses].reverse().find(m => qm[m] > 0) || '';
     const grupo = S.grupos?.[k] || linhaDe(k);
-    const fid = S.cmpCfg.porProduto[k] || S.cmpCfg.porGrupo[grupo] || '';
+    const pc = S.cmpCfg.prodCfg[k] || {};
+    const fid = (pc.f && fornPorId(pc.f) ? pc.f : '') || S.cmpCfg.porGrupo[grupo] || '';
     const forn = fornPorId(fid), prazo = forn ? +forn.prazo || 0 : padrao;
-    const estoque = e ? e[0] : null, custo = e ? e[1] : null;
+    // segurança: a do produto, senão a do fornecedor, senão a geral
+    const segDias = pc.seg !== '' && pc.seg != null ? +pc.seg : forn && forn.seg !== '' && forn.seg != null ? +forn.seg : seg;
+    const segOrig = pc.seg !== '' && pc.seg != null ? 'produto' : forn && forn.seg !== '' && forn.seg != null ? 'fornecedor' : 'geral';
+    const estoque = e[0], custo = e[1];
     const demDia = dem * (1 + aj / 100) / 30;
-    const cob = estoque != null && demDia > 0 ? estoque / demDia : null;
-    const ponto = prazo + seg;
+    const cob = demDia > 0 ? estoque / demDia : null;
+    const ponto = prazo + segDias;
     let st;
-    if (estoque == null) st = dem > 0 ? 'semcad' : null;
-    else if (estoque <= 0) st = dem > 0 ? 'ruptura' : null;
+    if (estoque <= 0) st = dem > 0 ? 'ruptura' : null;
     else if (dem === 0) st = 'semgiro';
     else if (cob < ponto) st = 'comprar';
     else if (cob < ponto + 15) st = 'atencao';
@@ -1571,15 +1592,15 @@ function calcCompras(){
     else st = 'ok';
     if (!st) continue;
     const sug = ['ruptura', 'comprar', 'atencao'].includes(st) ? Math.max(0, Math.ceil(demDia * (prazo + alvo) - estoque)) : 0;
-    const exc = st === 'excesso' && custo != null ? Math.max(0, (estoque - demDia * EXC_BASE) * custo) : st === 'semgiro' && custo != null ? estoque * custo : 0;
-    out.push({k, grupo, fid, forn: forn ? forn.nome : '', prazo, ponto, estoque, custo, valorEst: estoque != null && custo != null ? Math.max(0, estoque) * custo : 0,
-      dem, demDia, cob, st, sug, valorSug: custo != null ? sug * custo : null, exc, fat, recente, anterior, tend, ultima, ult: baseMs.map(m => qm[m] || 0)});
+    const exc = st === 'excesso' ? Math.max(0, (estoque - demDia * EXC_BASE) * custo) : st === 'semgiro' ? estoque * custo : 0;
+    out.push({k, grupo, fid, forn: forn ? forn.nome : '', prazo, segDias, segOrig, ponto, estoque, custo, valorEst: Math.max(0, estoque) * custo,
+      dem, demDia, cob, st, sug, valorSug: sug * custo, exc, fat, recente, anterior, tend, ultima, ult: baseMs.map(m => qm[m] || 0)});
   }
   const totFat = out.reduce((s, r) => s + r.fat, 0); let acc = 0;
   [...out].sort((a, b) => b.fat - a.fat).forEach(r => { acc += r.fat; r.acum = totFat ? acc / totFat : 0; r.curva = r.fat <= 0 ? '' : r.acum <= .8 ? 'A' : r.acum <= .95 ? 'B' : 'C'; });
   return {rows: out, baseMs, antMs, ult12, N, totFat};
 }
-const badgeCmp = st => st === 'semcad' ? '<span class="badge gray">Sem cadastro</span>' : `<span class="badge ${CMP_ST[st][1]}">${CMP_ST[st][0]}</span>`;
+const badgeCmp = st => `<span class="badge ${CMP_ST[st][1]}">${CMP_ST[st][0]}</span>`;
 const fmtCob = c => c == null ? '—' : c > 999 ? '999+' : fmtN(c);
 function baixarCSV(nome, cab, linhas){
   const cel = x => { if (x == null) return ''; if (typeof x === 'number') return String(Math.round(x * 100) / 100).replace('.', ','); const s = String(x); return /[;"\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
@@ -1590,7 +1611,7 @@ function baixarCSV(nome, cab, linhas){
 function renderCompras(){
   if (!isAdmin()) { S.tab = 'painel'; return render(); }
   const temEst = S.estq && Object.keys(S.estq.q || {}).length;
-  const C = calcCompras(), R = C.rows.filter(r => r.st !== 'semcad');
+  const C = calcCompras(), R = C.rows;
   const soma = (f, g) => R.filter(f).reduce((s, r) => s + (g(r) || 0), 0);
   const nRup = R.filter(r => r.st === 'ruptura').length, nCmp = R.filter(r => r.st === 'comprar').length, nAt = R.filter(r => r.st === 'atencao').length;
   const kpi = (lbl, val, sub) => `<div class="card kpi"><div class="lbl">${lbl}</div><div class="val num">${val}</div><div class="cmp">${sub || '&nbsp;'}</div></div>`;
@@ -1645,18 +1666,16 @@ function renderComprasCompra(body, C){
   const rows = ordenar(aplicarFiltrosCmp(base), {st: r => CMP_ST[r.st][2], p: r => r.k, g: r => r.grupo, f: r => r.forn || '~', e: r => r.estoque, d: r => r.dem, c: r => r.cob ?? -1, s: r => r.sug, v: r => r.valorSug}, st);
   const tot = rows.reduce((s, r) => s + (r.valorSug || 0), 0);
   const ms = C.baseMs.map(m => MESES[+m.slice(5) - 1]).join(' · ');
-  const semCad = C.rows.filter(r => r.st === 'semcad');
   body.innerHTML = `<div class="card">
-    <h2>O que comprar</h2><p class="sub">Compra sugerida = venda do prazo de entrega + ${fmtN(cmpParam('alvo'))} dias de cobertura, menos o estoque. "Comprar já": o estoque acaba antes de o pedido chegar (prazo do fornecedor + ${fmtN(cmpParam('seguranca'))} dias de segurança). "Atenção": até 15 dias além disso. Não desconta pedidos já feitos.</p>
+    <h2>O que comprar</h2><p class="sub">Compra sugerida = venda do prazo de entrega + ${fmtN(cmpParam('alvo'))} dias de cobertura, menos o estoque. "Comprar já": o estoque acaba antes de o pedido chegar (prazo do fornecedor + dias de segurança do produto ou do fornecedor). "Atenção": até 15 dias além disso. Só entram os produtos do último Relatório de Análise de Estoque. Não desconta pedidos já feitos.</p>
     ${filtrosCmp(base, `<div class="seg"><button data-nv="todos" aria-pressed="${S.cmpNivel !== 'urgente'}">Com atenção</button><button data-nv="urgente" aria-pressed="${S.cmpNivel === 'urgente'}">Só urgentes</button></div>
       <span class="help"><b>${fmtN(rows.length)}</b> itens · <b>${fmtBRL(tot)}</b></span>
       <button class="btn sm" id="c-copy">Copiar pedido</button><button class="btn sm" id="c-csv">Baixar CSV</button>`)}
     ${rows.length ? `<div class="tbl-wrap"><table class="t"><thead><tr>${thOrd(st, 'st', 'Situação')}${thOrd(st, 'p', 'Produto', '', 'data-txt')}${thOrd(st, 'g', 'Grupo', '', 'data-txt')}${thOrd(st, 'f', 'Fornecedor', '', 'data-txt')}${thOrd(st, 'e', 'Estoque', 'r')}${thOrd(st, 'd', 'Venda/mês', 'r')}${thOrd(st, 'c', 'Cobertura', 'r')}${thOrd(st, 's', 'Comprar', 'r')}${thOrd(st, 'v', 'Valor', 'r')}<th class="r">Vendas (${ms})</th></tr></thead><tbody>
       ${rows.map(r => `<tr><td>${badgeCmp(r.st)}</td><td><div class="cname">${esc(r.k)}</div></td><td>${esc(r.grupo)}</td><td>${r.forn ? esc(r.forn) : '<span class="ccode">padrão</span>'}<div class="ccode" style="white-space:nowrap">prazo ${fmtN(r.prazo)} dias</div></td>
-        <td class="r num">${fmtQ(r.estoque)}</td><td class="r num">${fmtN(r.dem)}</td><td class="r num" style="white-space:nowrap">${r.st === 'ruptura' ? '0' : fmtCob(r.cob)} dias<div class="ccode">pedir com ${fmtN(r.ponto)}</div></td>
+        <td class="r num">${fmtQ(r.estoque)}</td><td class="r num">${fmtN(r.dem)}</td><td class="r num" style="white-space:nowrap">${r.st === 'ruptura' ? '0' : fmtCob(r.cob)} dias<div class="ccode" title="prazo ${fmtN(r.prazo)} + segurança ${fmtN(r.segDias)} (${r.segOrig})">pedir com ${fmtN(r.ponto)} (seg. ${fmtN(r.segDias)})</div></td>
         <td class="r num"><b>${fmtN(r.sug)}</b></td><td class="r num">${r.valorSug != null ? fmtBRL(r.valorSug) : '—'}</td><td class="r num ccode">${r.ult.map(x => fmtN(x)).join(' · ')}</td></tr>`).join('')}
       </tbody><tfoot><tr><td colspan="8">Total</td><td class="r num">${fmtBRL(tot)}</td><td></td></tr></tfoot></table></div>` : '<div class="empty">Nada para comprar com esses filtros.</div>'}
-    ${semCad.length ? `<div class="msg info" style="margin-top:12px">${semCad.length} produto(s) vendidos recentemente não estão no relatório de estoque (cadastro renomeado ou inativo) e ficaram fora: ${esc(semCad.sort((a, b) => b.dem - a.dem).slice(0, 8).map(r => r.k).join(', '))}${semCad.length > 8 ? '…' : ''}</div>` : ''}
   </div>`;
   const re = () => renderComprasCompra(body, C);
   ligarFiltrosCmp(re); ligarOrdem('compra', re);
@@ -1666,26 +1685,57 @@ function renderComprasCompra(body, C){
     const txt = Object.entries(porF).map(([f, lst]) => `${f}\n` + lst.map(r => `${fmtN(r.sug)} x ${r.k}`).join('\n')).join('\n\n');
     try { await navigator.clipboard.writeText(txt); toast('Pedido copiado'); } catch { toast('Não consegui copiar. Use o CSV.'); }
   };
-  $('#c-csv').onclick = () => baixarCSV('compras_sugeridas.csv', ['Situação', 'Produto', 'Grupo', 'Fornecedor', 'Prazo (dias)', 'Estoque', 'Venda/mês', 'Cobertura (dias)', 'Comprar', 'Custo unit.', 'Valor', ...C.baseMs.map(mesLabel)],
-    rows.map(r => [CMP_ST[r.st][0], r.k, r.grupo, r.forn, r.prazo, r.estoque, Math.round(r.dem), r.cob == null ? 0 : Math.round(r.cob), r.sug, r.custo, r.valorSug, ...r.ult]));
+  $('#c-csv').onclick = () => baixarCSV('compras_sugeridas.csv', ['Situação', 'Produto', 'Grupo', 'Fornecedor', 'Prazo (dias)', 'Segurança (dias)', 'Estoque', 'Venda/mês', 'Cobertura (dias)', 'Comprar', 'Custo unit.', 'Valor', ...C.baseMs.map(mesLabel)],
+    rows.map(r => [CMP_ST[r.st][0], r.k, r.grupo, r.forn, r.prazo, r.segDias, r.estoque, Math.round(r.dem), r.cob == null ? 0 : Math.round(r.cob), r.sug, r.custo, r.valorSug, ...r.ult]));
 }
 
 function renderComprasExcesso(body, C){
   const st = S.cmpSort.excesso;
   const base = C.rows.filter(r => r.st === 'excesso' || r.st === 'semgiro');
-  const rows = ordenar(aplicarFiltrosCmp(base), {st: r => CMP_ST[r.st][2], p: r => r.k, g: r => r.grupo, e: r => r.estoque, ve: r => r.valorEst, d: r => r.dem, c: r => r.cob ?? 1e9, exc: r => r.exc, u: r => r.ultima}, st);
-  const tot = rows.reduce((s, r) => s + r.exc, 0), totEst = rows.reduce((s, r) => s + r.valorEst, 0);
+  const pagSt = k => S.cmpCfg.pagamento[k]?.st || '';
+  const aPagar = r => { const p = pctPago(r.k); return p == null ? null : r.valorEst * (1 - p / 100); };
+  let rows = aplicarFiltrosCmp(base);
+  if (S.cmpPag) rows = rows.filter(r => pagSt(r.k) === (S.cmpPag === '-' ? '' : S.cmpPag));
+  rows = ordenar(rows, {st: r => CMP_ST[r.st][2], p: r => r.k, g: r => r.grupo, e: r => r.estoque, ve: r => r.valorEst, d: r => r.dem, c: r => r.cob ?? 1e9, exc: r => r.exc, u: r => r.ultima, pg: r => pctPago(r.k) ?? -1, ap: r => aPagar(r) ?? -1}, st);
+  const resumo = () => {
+    const tot = rows.reduce((s, r) => s + r.exc, 0), totEst = rows.reduce((s, r) => s + r.valorEst, 0);
+    const pago = rows.reduce((s, r) => { const p = pctPago(r.k); return s + (p == null ? 0 : r.valorEst * p / 100); }, 0);
+    const ap = rows.reduce((s, r) => s + (aPagar(r) || 0), 0), semInfo = rows.filter(r => pctPago(r.k) == null).length;
+    return {tot, totEst, pago, ap, semInfo};
+  };
+  const z = resumo();
+  const resumoTxt = z => `<b>${fmtN(rows.length)}</b> itens · ${fmtBRL(z.totEst)} em estoque · <b>${fmtBRL(z.tot)}</b> parados · pago ${fmtBRL(z.pago)} · a pagar <b>${fmtBRL(z.ap)}</b>${z.semInfo ? ` · ${z.semInfo} sem pagamento informado` : ''}`;
+  const segB = (v, l) => `<button data-pf="${v}" aria-pressed="${(S.cmpPag || '') === v}">${l}</button>`;
+  const selPag = r => `<select class="i" data-pag="${esc(r.k)}" style="padding:4px 8px;width:auto">${Object.entries(PAG).map(([v, l]) => `<option value="${v}" ${pagSt(r.k) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+  const inPct = r => pagSt(r.k) === 'parcial' ? `<input class="i" type="number" min="0" max="100" step="1" data-pct="${esc(r.k)}" value="${esc(S.cmpCfg.pagamento[r.k]?.pct ?? '')}" placeholder="%" style="width:72px;padding:4px 6px;text-align:right"> %` : '';
+  const apTxt = r => { const v = aPagar(r); return v == null ? '—' : fmtBRL(v); };
   body.innerHTML = `<div class="card">
-    <h2>Excesso e sem giro</h2><p class="sub">Excesso: estoque para mais de ${EXC_DIAS} dias. Sem giro: nenhuma venda em ${C.N} meses. "Valor parado" = estoque acima de ${EXC_BASE} dias de venda (no sem giro, o estoque inteiro). Bons candidatos a suspender compras, fazer ação de venda ou negociar devolução.</p>
-    ${filtrosCmp(base, `<span class="help"><b>${fmtN(rows.length)}</b> itens · ${fmtBRL(totEst)} em estoque · <b>${fmtBRL(tot)}</b> parados</span><button class="btn sm" id="e-csv">Baixar CSV</button>`)}
-    ${rows.length ? `<div class="tbl-wrap"><table class="t"><thead><tr>${thOrd(st, 'st', 'Situação')}${thOrd(st, 'p', 'Produto', '', 'data-txt')}${thOrd(st, 'g', 'Grupo', '', 'data-txt')}${thOrd(st, 'e', 'Estoque', 'r')}${thOrd(st, 've', 'Valor em estoque', 'r')}${thOrd(st, 'd', 'Venda/mês', 'r')}${thOrd(st, 'c', 'Cobertura', 'r')}${thOrd(st, 'exc', 'Valor parado', 'r')}${thOrd(st, 'u', 'Última venda', '', 'data-txt')}</tr></thead><tbody>
-      ${rows.map(r => `<tr><td>${badgeCmp(r.st)}</td><td><div class="cname">${esc(r.k)}</div></td><td>${esc(r.grupo)}</td><td class="r num">${fmtQ(r.estoque)}</td><td class="r num">${fmtBRL(r.valorEst)}</td><td class="r num">${fmtN(r.dem)}</td><td class="r num">${r.cob == null ? '—' : fmtCob(r.cob) + ' d'}</td><td class="r num"><b>${fmtBRL(r.exc)}</b></td><td>${r.ultima ? mesLabel(r.ultima) : 'sem venda'}</td></tr>`).join('')}
-      </tbody><tfoot><tr><td colspan="4">Total</td><td class="r num">${fmtBRL(totEst)}</td><td colspan="2"></td><td class="r num">${fmtBRL(tot)}</td><td></td></tr></tfoot></table></div>` : '<div class="empty">Nenhum item em excesso com esses filtros.</div>'}
+    <h2>Excesso e sem giro</h2><p class="sub">Excesso: estoque para mais de ${EXC_DIAS} dias. Sem giro: nenhuma venda em ${C.N} meses. "Valor parado" = estoque acima de ${EXC_BASE} dias de venda (no sem giro, o estoque inteiro). Em <b>Pagamento</b>, marque se a mercadoria já foi paga ao fornecedor: o "a pagar" é calculado sobre o valor em estoque (custo). A marcação é salva na hora.</p>
+    ${filtrosCmp(base, `<div class="seg">${segB('', 'Todos')}${segB('pago', 'Pagos')}${segB('parcial', 'Parciais')}${segB('nao', 'Não pagos')}${segB('-', 'Sem informação')}</div><button class="btn sm" id="e-csv">Baixar CSV</button>`)}
+    <p class="help" id="e-resumo" style="margin:0 0 10px">${resumoTxt(z)}</p>
+    ${rows.length ? `<div class="tbl-wrap"><table class="t"><thead><tr>${thOrd(st, 'st', 'Situação')}${thOrd(st, 'p', 'Produto', '', 'data-txt')}${thOrd(st, 'e', 'Estoque', 'r')}${thOrd(st, 've', 'Valor em estoque', 'r')}${thOrd(st, 'd', 'Venda/mês', 'r')}${thOrd(st, 'c', 'Cobertura', 'r')}${thOrd(st, 'exc', 'Valor parado', 'r')}${thOrd(st, 'u', 'Última venda', '', 'data-txt')}${thOrd(st, 'pg', 'Pagamento')}${thOrd(st, 'ap', 'A pagar', 'r')}</tr></thead><tbody>
+      ${rows.map(r => `<tr><td>${badgeCmp(r.st)}</td><td><div class="cname">${esc(r.k)}</div><div class="ccode">${esc(r.grupo)}</div></td><td class="r num">${fmtQ(r.estoque)}</td><td class="r num">${fmtBRL(r.valorEst)}</td><td class="r num">${fmtN(r.dem)}</td><td class="r num" style="white-space:nowrap">${r.cob == null ? '—' : fmtCob(r.cob) + ' dias'}</td><td class="r num"><b>${fmtBRL(r.exc)}</b></td><td>${r.ultima ? mesLabel(r.ultima) : 'sem venda'}</td>
+        <td style="white-space:nowrap">${selPag(r)} ${inPct(r)}</td><td class="r num" data-ap="${esc(r.k)}">${apTxt(r)}</td></tr>`).join('')}
+      </tbody><tfoot><tr><td colspan="3">Total</td><td class="r num">${fmtBRL(z.totEst)}</td><td colspan="2"></td><td class="r num">${fmtBRL(z.tot)}</td><td colspan="2"></td><td class="r num" id="e-tot-ap">${fmtBRL(z.ap)}</td></tr></tfoot></table></div>` : '<div class="empty">Nenhum item com esses filtros.</div>'}
   </div>`;
-  const re = () => renderComprasExcesso(body, C);
+  const re = () => { const y = window.scrollY; renderComprasExcesso(body, C); window.scrollTo(0, y); };
   ligarFiltrosCmp(re); ligarOrdem('excesso', re);
-  $('#e-csv').onclick = () => baixarCSV('excesso_estoque.csv', ['Situação', 'Produto', 'Grupo', 'Estoque', 'Valor em estoque', 'Venda/mês', 'Cobertura (dias)', 'Valor parado', 'Última venda'],
-    rows.map(r => [CMP_ST[r.st][0], r.k, r.grupo, r.estoque, r.valorEst, Math.round(r.dem), r.cob == null ? '' : Math.round(r.cob), r.exc, r.ultima ? mesLabel(r.ultima) : 'sem venda']));
+  $$('[data-pf]').forEach(b => b.onclick = () => { S.cmpPag = b.dataset.pf; re(); });
+  $$('[data-pag]').forEach(s => s.onchange = () => {
+    const k = s.dataset.pag, v = s.value, pg = S.cmpCfg.pagamento;
+    if (!v) delete pg[k]; else pg[k] = {st: v, pct: v === 'parcial' ? (pg[k]?.pct ?? 50) : v === 'pago' ? 100 : 0};
+    salvarCfgDepois('Pagamento salvo'); re();
+    if (v === 'parcial') setTimeout(() => $(`[data-pct="${CSS.escape(k)}"]`)?.select(), 0);
+  });
+  // o % é atualizado sem redesenhar a tabela, para não perder o clique no próximo campo
+  $$('[data-pct]').forEach(i => i.oninput = () => {
+    const k = i.dataset.pct; S.cmpCfg.pagamento[k] = {st: 'parcial', pct: Math.min(100, Math.max(0, +i.value || 0))};
+    const r = rows.find(x => x.k === k), cel = $(`[data-ap="${CSS.escape(k)}"]`); if (cel && r) cel.textContent = apTxt(r);
+    const z2 = resumo(); $('#e-resumo').innerHTML = resumoTxt(z2); const t = $('#e-tot-ap'); if (t) t.textContent = fmtBRL(z2.ap);
+    salvarCfgDepois('Pagamento salvo');
+  });
+  $('#e-csv').onclick = () => baixarCSV('excesso_estoque.csv', ['Situação', 'Produto', 'Grupo', 'Estoque', 'Valor em estoque', 'Venda/mês', 'Cobertura (dias)', 'Valor parado', 'Última venda', 'Pagamento', '% pago', 'A pagar'],
+    rows.map(r => [CMP_ST[r.st][0], r.k, r.grupo, r.estoque, r.valorEst, Math.round(r.dem), r.cob == null ? '' : Math.round(r.cob), r.exc, r.ultima ? mesLabel(r.ultima) : 'sem venda', PAG[pagSt(r.k)], pctPago(r.k), aPagar(r)]));
 }
 
 function renderComprasTend(body, C){
@@ -1695,7 +1745,7 @@ function renderComprasTend(body, C){
   if (S.cmpCurva) rows = rows.filter(r => r.curva === S.cmpCurva);
   if (S.cmpTend === 'alta') rows = rows.filter(r => r.tend != null && r.tend >= .15);
   if (S.cmpTend === 'queda') rows = rows.filter(r => r.tend != null && r.tend <= -.15);
-  rows = ordenar(rows, {cv: r => r.curva, p: r => r.k, g: r => r.grupo, fat: r => r.fat, ac: r => r.acum, an: r => r.anterior, re: r => r.recente, t: r => r.tend == null ? null : r.tend === Infinity ? 1e9 : r.tend, e: r => r.estoque, c: r => r.cob ?? -1, st: r => r.st === 'semcad' ? 9 : CMP_ST[r.st][2]}, st);
+  rows = ordenar(rows, {cv: r => r.curva, p: r => r.k, g: r => r.grupo, fat: r => r.fat, ac: r => r.acum, an: r => r.anterior, re: r => r.recente, t: r => r.tend == null ? null : r.tend === Infinity ? 1e9 : r.tend, e: r => r.estoque, c: r => r.cob ?? -1, st: r => CMP_ST[r.st][2]}, st);
   const cnt = c => base.filter(r => r.curva === c).length;
   const per = ms => ms.length ? `${mesLabel(ms[0])}–${mesLabel(ms[ms.length - 1])}` : '—';
   // resumo por grupo
@@ -1718,33 +1768,42 @@ function renderComprasTend(body, C){
   $$('[data-cu]').forEach(b => b.onclick = () => { S.cmpCurva = b.dataset.cu; re(); });
   $$('[data-td]').forEach(b => b.onclick = () => { S.cmpTend = b.dataset.td; re(); });
   $('#t-csv').onclick = () => baixarCSV('curva_abc_tendencia.csv', ['Curva', 'Produto', 'Grupo', 'Faturamento 12m', '% acumulado', 'Média antes', 'Média recente', 'Tendência %', 'Estoque', 'Cobertura (dias)', 'Situação'],
-    rows.map(r => [r.curva, r.k, r.grupo, r.fat, r.acum * 100, r.anterior == null ? '' : Math.round(r.anterior), Math.round(r.recente), r.tend == null || r.tend === Infinity ? '' : r.tend * 100, r.estoque, r.cob == null ? '' : Math.round(r.cob), r.st === 'semcad' ? 'Sem cadastro' : CMP_ST[r.st][0]]));
+    rows.map(r => [r.curva, r.k, r.grupo, r.fat, r.acum * 100, r.anterior == null ? '' : Math.round(r.anterior), Math.round(r.recente), r.tend == null || r.tend === Infinity ? '' : r.tend * 100, r.estoque, r.cob == null ? '' : Math.round(r.cob), CMP_ST[r.st][0]]));
 }
 
 function renderComprasForn(body, C){
   const cfg = S.cmpCfg, fs = cfg.fornecedores;
   const grupos = [...new Set([...Object.values(S.grupos || {}), ...C.rows.map(r => r.grupo)])].sort((a, b) => a.localeCompare(b, 'pt-BR'));
-  const optF = sel => `<option value="">Prazo padrão (${fmtN(cmpParam('prazoPadrao'))} dias)</option>` + fs.map(f => `<option value="${esc(f.id)}" ${sel === f.id ? 'selected' : ''}>${esc(f.nome || 'sem nome')} · ${fmtN(+f.prazo || 0)} d</option>`).join('');
-  const prods = C.rows.map(r => r.k).sort();
+  const segGeral = cmpParam('seguranca');
+  const optF = (sel, vazio) => `<option value="">${vazio}</option>` + fs.map(f => `<option value="${esc(f.id)}" ${sel === f.id ? 'selected' : ''}>${esc(f.nome || 'sem nome')} · ${fmtN(+f.prazo || 0)} d</option>`).join('');
+  const prods = Object.keys(S.estq?.q || {}).sort();
   const par = (k, l, help, opts) => `<label class="f">${l}</label>${opts ? `<select class="i" data-par="${k}">${opts.map(o => `<option value="${o}" ${cmpParam(k) === o ? 'selected' : ''}>${o} meses</option>`).join('')}</select>` : `<input class="i" type="number" step="1" data-par="${k}" value="${esc(cfg.params?.[k] ?? CMP_DEF[k])}">`}<div class="help">${help}</div>`;
+  const rowDe = k => C.rows.find(r => r.k === k);
+  const pcs = Object.entries(cfg.prodCfg).sort((a, b) => a[0].localeCompare(b[0], 'pt-BR'));
+  const numIn = (attr, id, val, ph) => `<input class="i" type="number" min="0" ${attr}="${esc(id)}" value="${esc(val ?? '')}" placeholder="${esc(ph)}" style="width:96px;text-align:right">`;
   body.innerHTML = `
     <div class="card" style="margin-bottom:14px"><div class="row-actions" style="margin:0"><button class="btn primary" id="cfg-save" ${S.cmpSujo ? '' : 'disabled'}>Salvar configurações</button><span class="help" id="cfg-msg">${S.cmpSujo ? 'Alterações não salvas' : S.cmpCfgMeta ? `Salvo em ${new Date(S.cmpCfgMeta.enviadoEm).toLocaleString('pt-BR')}${S.cmpCfgMeta.enviadoPor ? ' por ' + esc(S.cmpCfgMeta.enviadoPor) : ''}` : 'Ainda não salvo'}</span></div></div>
     <div class="grid g32">
       <div>
-        <div class="card"><h2>Fornecedores e prazos de entrega</h2><p class="sub">O prazo (em dias corridos, do pedido até a mercadoria chegar) define quando cada item precisa ser pedido.</p>
-          ${fs.length ? `<table class="t"><thead><tr><th>Fornecedor</th><th class="r">Prazo (dias)</th><th class="r">Itens</th><th></th></tr></thead><tbody>
-          ${fs.map(f => `<tr><td><input class="i" data-fn="${esc(f.id)}" value="${esc(f.nome)}" placeholder="Nome do fornecedor"></td><td class="r"><input class="i" type="number" min="0" data-fp="${esc(f.id)}" value="${esc(f.prazo)}" style="width:90px;text-align:right"></td><td class="r num">${fmtN(C.rows.filter(r => r.fid === f.id).length)}</td><td class="r"><button class="btn sm danger" data-frm="${esc(f.id)}">Remover</button></td></tr>`).join('')}
-          </tbody></table>` : '<div class="empty">Nenhum fornecedor cadastrado. Enquanto isso, todos os itens usam o prazo padrão.</div>'}
+        <div class="card"><h2>Fornecedores, prazos e segurança</h2><p class="sub"><b>Prazo</b>: dias corridos do pedido até a mercadoria chegar. <b>Segurança</b>: dias de folga para os itens desse fornecedor (atraso, pico de venda). Em branco, usa a segurança geral (${fmtN(segGeral)} dias).</p>
+          ${fs.length ? `<table class="t"><thead><tr><th>Fornecedor</th><th class="r">Prazo (dias)</th><th class="r">Segurança (dias)</th><th class="r">Itens</th><th></th></tr></thead><tbody>
+          ${fs.map(f => `<tr><td><input class="i" data-fn="${esc(f.id)}" value="${esc(f.nome)}" placeholder="Nome do fornecedor"></td><td class="r">${numIn('data-fp', f.id, f.prazo, '')}</td><td class="r">${numIn('data-fs', f.id, f.seg, 'geral ' + fmtN(segGeral))}</td><td class="r num">${fmtN(C.rows.filter(r => r.fid === f.id).length)}</td><td class="r"><button class="btn sm danger" data-frm="${esc(f.id)}">Remover</button></td></tr>`).join('')}
+          </tbody></table>` : '<div class="empty">Nenhum fornecedor cadastrado. Enquanto isso, todos os itens usam o prazo padrão e a segurança geral.</div>'}
           <div class="row-actions"><button class="btn" id="f-add">+ Adicionar fornecedor</button></div></div>
-        <div class="card" style="margin-top:14px"><h2>Fornecedor de cada grupo</h2><p class="sub">Vale para todos os produtos do grupo, menos as exceções abaixo.</p>
-          <table class="t"><tbody>${grupos.map(g => `<tr><td>${esc(g)}</td><td class="r"><select class="i" data-gf="${esc(g)}" style="width:auto;min-width:220px">${optF(cfg.porGrupo[g] || '')}</select></td></tr>`).join('')}</tbody></table></div>
-        <div class="card" style="margin-top:14px"><h2>Exceções por produto</h2><p class="sub">Para um produto que vem de um fornecedor diferente do resto do grupo.</p>
-          <div class="toolbar"><input class="i" id="ex-prod" list="ex-list" placeholder="Digite o produto" style="flex:1;min-width:220px"><datalist id="ex-list">${prods.map(p => `<option value="${esc(p)}">`).join('')}</datalist><select class="i" id="ex-forn" style="width:auto">${fs.map(f => `<option value="${esc(f.id)}">${esc(f.nome || 'sem nome')}</option>`).join('')}</select><button class="btn" id="ex-add" ${fs.length ? '' : 'disabled'}>Adicionar</button></div>
-          ${Object.keys(cfg.porProduto).length ? `<table class="t"><tbody>${Object.entries(cfg.porProduto).sort().map(([p, f]) => `<tr><td>${esc(p)}</td><td>${esc(fornPorId(f)?.nome || 'fornecedor removido')}</td><td class="r"><button class="btn sm" data-exrm="${esc(p)}">Remover</button></td></tr>`).join('')}</tbody></table>` : '<div class="empty">Nenhuma exceção.</div>'}</div>
+        <div class="card" style="margin-top:14px"><h2>Fornecedor de cada grupo</h2><p class="sub">Vale para todos os produtos do grupo, menos os configurados por produto abaixo.</p>
+          <table class="t"><tbody>${grupos.map(g => `<tr><td>${esc(g)}</td><td class="r"><select class="i" data-gf="${esc(g)}" style="width:auto;min-width:220px">${optF(cfg.porGrupo[g] || '', `Prazo padrão (${fmtN(cmpParam('prazoPadrao'))} dias)`)}</select></td></tr>`).join('')}</tbody></table></div>
+        <div class="card" style="margin-top:14px"><h2>Configuração por produto</h2><p class="sub">Para um produto com fornecedor diferente do grupo ou com tempo de venda próprio. Segurança em branco = a do fornecedor.</p>
+          <div class="toolbar"><input class="i" id="ex-prod" list="ex-list" placeholder="Digite o produto" style="flex:1;min-width:220px"><datalist id="ex-list">${prods.map(p => `<option value="${esc(p)}">`).join('')}</datalist>
+            <select class="i" id="ex-forn" style="width:auto">${optF('', 'Fornecedor do grupo')}</select>${numIn('id', 'ex-seg', '', 'segurança')}<button class="btn" id="ex-add">Adicionar</button></div>
+          <div class="help" id="ex-msg"></div>
+          ${pcs.length ? `<div class="tbl-wrap" style="max-height:420px"><table class="t"><thead><tr><th>Produto</th><th>Fornecedor</th><th class="r">Segurança (dias)</th><th class="r">Usado hoje</th><th></th></tr></thead><tbody>${pcs.map(([p, c]) => { const r = rowDe(p); return `<tr><td><div class="cname">${esc(p)}</div>${r ? '' : '<div class="ccode">não está no relatório de estoque atual</div>'}</td>
+            <td><select class="i" data-pcf="${esc(p)}" style="width:auto;padding:4px 8px">${optF(c.f && fornPorId(c.f) ? c.f : '', 'Fornecedor do grupo')}</select></td>
+            <td class="r">${numIn('data-pcs', p, c.seg, r ? 'forn. ' + fmtN(r.segDias) : '')}</td>
+            <td class="r num ccode">${r ? `prazo ${fmtN(r.prazo)} + seg. ${fmtN(r.segDias)}` : '—'}</td><td class="r"><button class="btn sm" data-exrm="${esc(p)}">Remover</button></td></tr>`; }).join('')}</tbody></table></div>` : '<div class="empty">Nenhum produto configurado.</div>'}</div>
       </div>
-      <div class="card"><h2>Parâmetros do cálculo</h2><p class="sub">Valem para todos os itens.</p>
+      <div class="card"><h2>Parâmetros do cálculo</h2><p class="sub">Valem para todos os itens, menos onde o fornecedor ou o produto tiver valor próprio.</p>
         ${par('base', 'Base da demanda', 'Média dos últimos meses de venda. Meses zerados ficam fora (podem ter sido ruptura).', [3, 4, 6])}
-        ${par('seguranca', 'Estoque de segurança (dias)', 'Folga para atraso do fornecedor ou pico de venda.')}
+        ${par('seguranca', 'Estoque de segurança geral (dias)', 'Usado quando o fornecedor e o produto não têm segurança própria.')}
         ${par('alvo', 'Cobertura depois da entrega (dias)', 'Quantos dias de venda cada pedido deve cobrir depois de chegar.')}
         ${par('prazoPadrao', 'Prazo padrão (dias)', 'Usado quando o item não tem fornecedor definido.')}
         ${par('ajuste', 'Ajuste sazonal (%)', 'Aumenta ou reduz a demanda usada na compra. Ex.: 10 em dezembro e janeiro, que vendem mais.')}
@@ -1752,24 +1811,33 @@ function renderComprasForn(body, C){
     </div>`;
   const sujo = () => { S.cmpSujo = true; const b = $('#cfg-save'); if (b) b.disabled = false; const m = $('#cfg-msg'); if (m) m.textContent = 'Alterações não salvas'; };
   const re = () => { const y = window.scrollY; renderCompras(); window.scrollTo(0, y); };
+  const nVal = v => v === '' ? '' : Math.max(0, +v);
+  // campos de texto e número: guardam ao digitar, sem redesenhar (para não perder o clique no próximo campo)
   $$('[data-fn]').forEach(i => i.oninput = () => { fornPorId(i.dataset.fn).nome = i.value; sujo(); });
-  $$('[data-fp]').forEach(i => i.oninput = () => { fornPorId(i.dataset.fp).prazo = i.value === '' ? '' : Math.max(0, +i.value); sujo(); });
+  $$('[data-fp]').forEach(i => i.oninput = () => { fornPorId(i.dataset.fp).prazo = nVal(i.value); sujo(); });
+  $$('[data-fs]').forEach(i => i.oninput = () => { fornPorId(i.dataset.fs).seg = nVal(i.value); sujo(); });
+  $$('[data-pcs]').forEach(i => i.oninput = () => { cfg.prodCfg[i.dataset.pcs] = {...(cfg.prodCfg[i.dataset.pcs] || {}), seg: nVal(i.value)}; sujo(); });
+  $$('[data-pcf]').forEach(s => s.onchange = () => { cfg.prodCfg[s.dataset.pcf] = {...(cfg.prodCfg[s.dataset.pcf] || {}), f: s.value}; S.cmpSujo = true; re(); });
   $$('[data-frm]').forEach(b => b.onclick = () => {
     const id = b.dataset.frm; cfg.fornecedores = fs.filter(f => f.id !== id);
     for (const g in cfg.porGrupo) if (cfg.porGrupo[g] === id) delete cfg.porGrupo[g];
-    for (const p in cfg.porProduto) if (cfg.porProduto[p] === id) delete cfg.porProduto[p];
+    for (const p in cfg.prodCfg) if (cfg.prodCfg[p].f === id) cfg.prodCfg[p].f = '';
     S.cmpSujo = true; re();
   });
-  $('#f-add').onclick = () => { cfg.fornecedores.push({id: 'f' + Date.now().toString(36), nome: '', prazo: cmpParam('prazoPadrao')}); S.cmpSujo = true; re(); setTimeout(() => { const l = $$('[data-fn]'); l[l.length - 1]?.focus(); }, 0); };
+  $('#f-add').onclick = () => { cfg.fornecedores.push({id: 'f' + Date.now().toString(36), nome: '', prazo: cmpParam('prazoPadrao'), seg: ''}); S.cmpSujo = true; re(); setTimeout(() => { const l = $$('[data-fn]'); l[l.length - 1]?.focus(); }, 0); };
   $$('[data-gf]').forEach(s => s.onchange = () => { if (s.value) cfg.porGrupo[s.dataset.gf] = s.value; else delete cfg.porGrupo[s.dataset.gf]; S.cmpSujo = true; re(); });
-  $('#ex-add').onclick = () => { const p = normProd($('#ex-prod').value), f = $('#ex-forn').value; if (!p || !f) return; cfg.porProduto[p] = f; S.cmpSujo = true; re(); };
-  $$('[data-exrm]').forEach(b => b.onclick = () => { delete cfg.porProduto[b.dataset.exrm]; S.cmpSujo = true; re(); });
-  $$('[data-par]').forEach(i => i.onchange = () => { cfg.params = {...(cfg.params || {}), [i.dataset.par]: i.value === '' ? CMP_DEF[i.dataset.par] : +i.value}; S.cmpSujo = true; re(); });
+  $('#ex-add').onclick = () => {
+    const p = normProd($('#ex-prod').value), f = $('#ex-forn').value, sg = $('#ex-seg').value;
+    if (!p) return;
+    if (!S.estq?.q?.[p]) { $('#ex-msg').textContent = 'Produto não encontrado no relatório de estoque. Escolha um nome da lista.'; return; }
+    if (!f && sg === '') { $('#ex-msg').textContent = 'Escolha um fornecedor ou informe a segurança.'; return; }
+    cfg.prodCfg[p] = {f, seg: nVal(sg)}; S.cmpSujo = true; re();
+  };
+  $$('[data-exrm]').forEach(b => b.onclick = () => { delete cfg.prodCfg[b.dataset.exrm]; S.cmpSujo = true; re(); });
+  $$('[data-par]').forEach(i => { const f = () => { cfg.params = {...(cfg.params || {}), [i.dataset.par]: i.value === '' ? CMP_DEF[i.dataset.par] : +i.value}; sujo(); }; i.oninput = f; i.onchange = f; });
   $('#cfg-save').onclick = async () => {
     const b = $('#cfg-save'); b.disabled = true; $('#cfg-msg').textContent = 'Salvando…';
-    cfg.fornecedores = cfg.fornecedores.map(f => ({...f, nome: (f.nome || '').trim() || 'Fornecedor sem nome', prazo: +f.prazo || 0}));
-    const meta = {tipo: 'compras_cfg', enviadoPor: S.email, enviadoEm: new Date().toISOString()};
-    try { await S.store.saveArquivo('COMPRAS_CFG', meta, cfg); S.cmpCfgMeta = meta; S.cmpSujo = false; toast('Configurações de compras salvas'); re(); }
+    try { await salvarCfgCompras('Configurações de compras salvas'); re(); }
     catch (e) { $('#cfg-msg').textContent = erroFirebase(e); b.disabled = false; }
   };
 }
@@ -1950,7 +2018,7 @@ async function carregarDados(){
   S.calMeta = arqs.find(a => a.tipo === 'calendario') || null;
   S.cmpCfgMeta = arqs.find(a => a.tipo === 'compras_cfg') || null;
   S.arquivos = arqs.filter(a => a.tipo === 'mensal' || a.tipo === 'semanal'); S.status = status;
-  if (S.cmpCfgMeta) { try { const c = await S.store.getPayload(S.cmpCfgMeta.id); S.cmpCfg = {fornecedores: c.fornecedores || [], porGrupo: c.porGrupo || {}, porProduto: c.porProduto || {}, params: {...CMP_DEF, ...(c.params || {})}}; } catch {} }
+  if (S.cmpCfgMeta) { try { const c = await S.store.getPayload(S.cmpCfgMeta.id); S.cmpCfg = cfgComprasDe(c); } catch {} }
   if (S.calMeta) { try { const c = await S.store.getPayload(S.calMeta.id); S.cal = {folgas: c.folgas || {}, trabalhados: c.trabalhados || {}}; } catch { S.cal = {folgas: {}, trabalhados: {}}; } }
   const pEst = S.estoqueMeta ? S.store.getPayload(S.estoqueMeta.id).then(pl => { definirGrupos(pl.m); S.estq = pl.q && Object.keys(pl.q).length ? {q: pl.q, emissao: S.estoqueMeta.emissao} : null; }).catch(() => { definirGrupos(null); S.estq = null; }) : (definirGrupos(null), null);
   await Promise.all([pEst, ...S.arquivos.map(async a => { if (!S.payloads[a.id]) S.payloads[a.id] = decode(await S.store.getPayload(a.id)); })]);
