@@ -258,6 +258,7 @@ table.t tfoot td{position:sticky;bottom:0;background:var(--surface)}
       <button data-tab="produtos">Produtos</button>
       <button data-tab="clientes">Clientes</button>
       <button data-tab="alertas">Alertas<span class="count hidden" id="alert-count"></span></button>
+      <button data-tab="metas" class="adm">Metas</button>
       <button data-tab="compras" class="adm">Compras</button>
       <button data-tab="arquivos" class="adm">Arquivos</button>
       <button data-tab="usuarios" class="adm">Usuários</button>
@@ -690,7 +691,7 @@ function renderFiltros(){
   if (S.mes && isMes(S.mes)) { const m = S.mes.slice(2), inf = S.mesInfo[m]; nota = inf.mensal ? `Fechamento mensal de ${mesLabelL(m)}` : `Parcial: ${inf.usados.length} semana(s), até ${isoToBR(inf.ate)}`; }
   else if (S.mes) { const ms = perMeses(S.mes), parc = ms.filter(m => S.mesInfo[m].parcial).length; nota = `${ms.length} ${ms.length === 1 ? 'mês' : 'meses'} com dados${parc ? ` (${parc} parcial)` : ''}`; }
   $('#f-note').innerHTML = nota + (S.dataRef ? ` · Dados até ${isoToBR(S.dataRef)}` : '');
-  $('#filters').classList.toggle('hidden', S.tab === 'arquivos' || S.tab === 'usuarios' || S.tab === 'compras');
+  $('#filters').classList.toggle('hidden', S.tab === 'arquivos' || S.tab === 'usuarios' || S.tab === 'compras' || S.tab === 'metas');
   $('#fg-vend').classList.toggle('hidden', S.tab === 'vendedores');
   const n = alertas().length; const ac = $('#alert-count'); ac.textContent = n; ac.classList.toggle('hidden', !n);
 }
@@ -723,7 +724,7 @@ function render(){
     $('#go-arq')?.addEventListener('click', () => { S.tab = 'arquivos'; render(); });
     return;
   }
-  ({painel: renderPainel, vendedores: renderVendedores, produtos: renderProdutos, clientes: renderClientes, alertas: renderAlertas, compras: renderCompras, arquivos: renderArquivos, usuarios: renderUsuarios})[S.tab]();
+  ({painel: renderPainel, vendedores: renderVendedores, produtos: renderProdutos, clientes: renderClientes, alertas: renderAlertas, compras: renderCompras, metas: renderMetas, arquivos: renderArquivos, usuarios: renderUsuarios})[S.tab]();
 }
 
 /* ---------------- PAINEL ---------------- */
@@ -808,6 +809,7 @@ function renderPainel(){
     ${kpi('Itens vendidos (qtde)', fmtN(A.qtd), A.qtd, B?.qtd)}
   </div>
   ${proj.html}
+  ${mAtual ? metasPainelHTML(mAtual) : ''}
   ${cmpParcial}
   <div class="grid g32" style="margin-top:14px">
     <div class="card">
@@ -1510,6 +1512,151 @@ function fecharDrawer(){ $('#drawer').classList.add('hidden'); $('#drawer-bg').c
 $('#drawer-bg').addEventListener('click', fecharDrawer);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') fecharDrawer(); });
 
+/* ---------------- METAS ---------------- */
+// Gestor (administrador) define a meta de cada vendedor por mês; todos veem o acompanhamento no Painel.
+const META_DEF = {cap: 30, piso: -10, desafio: 0};
+S.metas = {meses: {}, params: {...META_DEF}}; S.metasMeta = null; S.metaMes = ''; S.metasSujo = false;
+const metaParam = k => { const v = S.metas.params?.[k]; return v == null || v === '' || isNaN(v) ? META_DEF[k] : +v; };
+const mAdd = (m, n) => { const d = new Date(+m.slice(0, 4), +m.slice(5, 7) - 1 + n, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+const vendasMes = m => S.fatos[m] ? somaPorVend(S.fatos[m]) : null;
+const mesFechado = m => S.mesInfo[m] && !S.mesInfo[m].parcial;
+const arred = v => Math.round(v / 1000) * 1000;
+
+// Sugestão = média de duas contas (ou a que existir):
+//  A) mesmo mês do ano anterior × (1 + crescimento do vendedor nos últimos 6 meses fechados contra os mesmos meses do ano anterior)
+//  B) média dos últimos 3 meses fechados × sazonalidade da empresa (mês alvo no ano anterior ÷ média dos 3 meses equivalentes no ano anterior)
+function sugerirMetas(M){
+  const cap = metaParam('cap') / 100, piso = metaParam('piso') / 100, desafio = metaParam('desafio') / 100;
+  const fech = S.meses.filter(m => m < M && mesFechado(m));
+  const ult6 = fech.slice(-6).filter(m => S.fatos[mAdd(m, -12)]), ult3 = fech.slice(-3);
+  const ly = vendasMes(mAdd(M, -12));
+  const ly3 = ult3.map(m => vendasMes(mAdd(m, -12)));
+  const saz = ly && ly3.length && ly3.every(Boolean) ? ly.tot / (ly3.reduce((s, x) => s + x.tot, 0) / ly3.length) : 1;
+  const vends = new Set(); ult3.forEach(m => vendasMes(m)?.t.forEach((v, k) => v > 0 && vends.add(k)));
+  Object.keys(S.metas.meses[M] || {}).forEach(k => vends.add(k));
+  const out = [];
+  for (const vc of vends) {
+    const soma = ms => ms.reduce((s, m) => s + (vendasMes(m)?.t.get(vc) || 0), 0);
+    const atual6 = soma(ult6), ant6 = soma(ult6.map(m => mAdd(m, -12)));
+    const cresc = ant6 > 0 ? atual6 / ant6 - 1 : null;
+    const crescUsado = cresc == null ? null : Math.min(cap, Math.max(piso, cresc));
+    const lyV = ly ? ly.t.get(vc) || 0 : 0;
+    // média recente: só os meses em que o vendedor vendeu (quem começou há pouco não é puxado para baixo)
+    const v3 = ult3.map(m => vendasMes(m)?.t.get(vc) || 0).filter(x => x > 0);
+    const media3 = v3.length ? v3.reduce((a, b) => a + b, 0) / v3.length : 0;
+    const A = lyV > 0 && crescUsado != null ? lyV * (1 + crescUsado) : null;
+    const B = media3 > 0 ? media3 * saz : null;
+    const base0 = A != null && B != null ? (A + B) / 2 : A ?? B, base = base0 && base0 >= 1000 ? base0 : 0;
+    if (!base && !(S.metas.meses[M] || {})[vc]) continue; // sem venda relevante e sem meta: fica fora
+    out.push({vc, nome: S.vendNome[vc] || vc, lyV, cresc, crescUsado, media3, A, B, sug: base ? arred(base * (1 + desafio)) : 0});
+  }
+  out.sort((a, b) => b.sug - a.sug || a.nome.localeCompare(b.nome, 'pt-BR'));
+  return {rows: out, saz, ult6, ult3, ly: !!ly};
+}
+
+/* Acompanhamento (todos os acessos): aparece no Painel quando o período é um mês com metas */
+function metasPainelHTML(m){
+  const metas = S.metas.meses[m]; if (!metas || !Object.values(metas).some(v => v > 0)) return '';
+  const inf = S.mesInfo[m], real = vendasMes(m) || {t: new Map(), tot: 0};
+  const duMes = diasUteis(inicioMes(m), fimMes(m));
+  const ate = inf?.ate || '', duFeitos = inf ? diasUteis(inf.inicio, inf.ate) : 0;
+  const parcial = !inf || inf.parcial, duFalta = ate ? diasUteis(isoDeNum(dayNum(ate) + 1), fimMes(m)) : duMes;
+  const pctDias = duMes ? Math.min(100, duFeitos / duMes * 100) : 0;
+  let vcs = Object.keys(metas).filter(vc => metas[vc] > 0);
+  if (S.vend) vcs = vcs.filter(vc => vc === S.vend);
+  if (!vcs.length) return '';
+  const linha = vc => {
+    const meta = vc ? metas[vc] : vcs.reduce((s, k) => s + metas[k], 0);
+    const r = vc ? real.t.get(vc) || 0 : vcs.reduce((s, k) => s + (real.t.get(k) || 0), 0);
+    const proj = parcial && duFeitos ? r / duFeitos * duMes : r;
+    const falta = Math.max(0, meta - r);
+    const st = r >= meta ? ['Meta batida', 'ok'] : !parcial ? ['Não bateu', 'crit'] : proj >= meta ? ['No ritmo', 'ok'] : proj >= meta * .9 ? ['Perto', 'warn'] : ['Abaixo do ritmo', 'crit'];
+    return {meta, r, proj, falta, pct: meta ? r / meta * 100 : 0, porDia: parcial && duFalta ? falta / duFalta : null, st};
+  };
+  vcs.sort((a, b) => linha(b).pct - linha(a).pct);
+  const barra = x => `<div class="prog" style="margin-top:6px;height:10px" title="${fmtN(x.pct, 0)}% da meta"><div class="prog-real" style="width:${Math.min(100, x.pct)}%;${x.st[1] === 'ok' ? 'background:var(--good)' : x.st[1] === 'warn' ? 'background:var(--warn)' : 'background:var(--crit)'}"></div>${parcial ? `<div class="prog-mark" style="left:${pctDias}%"></div>` : ''}</div>`;
+  const T = linha(null);
+  return `<div class="card" style="margin-top:14px">
+    <div class="card-head"><div><h2>🎯 Metas · ${mesLabel(m)}</h2>
+      <p class="sub">${parcial ? `Vendas até <b>${ate ? isoToBR(ate) : '—'}</b> · ${duFeitos} de ${duMes} dias úteis trabalhados (faltam ${duFalta})` : 'Mês fechado'}${S.vend ? ' · ' + esc(S.vendNome[S.vend] || '') : ''}</p></div></div>
+    ${S.vend ? '' : `<div class="grid g4">
+      <div class="fact"><div class="lbl">Meta da equipe</div><div class="val num">${fmtBRL(T.meta)}</div></div>
+      <div class="fact"><div class="lbl">Realizado</div><div class="val num">${fmtBRL(T.r)}</div><div class="ccode">${fmtN(T.pct, 1)}% da meta</div></div>
+      <div class="fact"><div class="lbl">Falta</div><div class="val num">${fmtBRL(T.falta)}</div>${T.porDia != null ? `<div class="ccode">${fmtBRL(T.porDia)} por dia útil</div>` : ''}</div>
+      <div class="fact"><div class="lbl">${parcial ? 'Projeção do mês' : 'Resultado'}</div><div class="val num">${fmtBRL(T.proj)}</div><div>${deltaHTML(T.proj, T.meta)} <span class="ccode">vs meta</span></div></div></div>`}
+    <div class="tbl-wrap" style="margin-top:12px"><table class="t"><thead><tr><th>Vendedor</th><th class="r">Meta</th><th class="r">Realizado</th><th style="min-width:180px">Atingido</th><th class="r">Falta</th>${parcial ? '<th class="r">Precisa por dia útil</th><th class="r">Projeção</th>' : ''}<th>Situação</th></tr></thead><tbody>
+    ${vcs.map(vc => { const x = linha(vc); return `<tr><td><button class="link" data-vend="${esc(vc)}">${esc(S.vendNome[vc] || vc)}</button></td><td class="r num">${fmtBRL(x.meta)}</td><td class="r num">${fmtBRL(x.r)}</td>
+      <td><div class="num" style="font-size:12px">${fmtN(x.pct, 1)}%</div>${barra(x)}</td><td class="r num"><b>${x.falta ? fmtBRL(x.falta) : '—'}</b></td>
+      ${parcial ? `<td class="r num">${x.porDia ? fmtBRL(x.porDia) : '—'}</td><td class="r num">${fmtBRL(x.proj)}</td>` : ''}<td><span class="badge ${x.st[1]}">${x.st[0]}</span></td></tr>`; }).join('')}
+    </tbody></table></div>
+    ${parcial ? `<p class="help" style="margin:10px 0 0">Barra: quanto da meta já foi vendido. A marca mostra ${fmtN(pctDias, 0)}% dos dias úteis já trabalhados: quem está à direita dela está no ritmo. Projeção = média por dia útil × dias úteis do mês.</p>` : ''}
+  </div>`;
+}
+
+/* Tela do gestor (administrador) */
+function renderMetas(){
+  if (!isAdmin()) { S.tab = 'painel'; return render(); }
+  const ult = S.meses[S.meses.length - 1];
+  if (!ult) { $('#main').innerHTML = '<div class="card"><div class="empty">Carregue as vendas em Arquivos para sugerir metas.</div></div>'; return; }
+  const opcoes = [...new Set([...S.meses.slice(-3), mAdd(ult, 1), mAdd(ult, 2), mAdd(ult, 3), ...Object.keys(S.metas.meses)])].sort();
+  // mês sugerido: o próximo, a não ser que o mês em andamento ainda esteja no começo (antes do dia 25)
+  if (!S.metaMes) S.metaMes = S.mesInfo[ult]?.parcial && S.dataRef && S.dataRef.slice(0, 7) === ult && +S.dataRef.slice(8) < 25 ? ult : mAdd(ult, 1);
+  const M = S.metaMes, sg = sugerirMetas(M), metas = (S.metas.meses[M] ||= {});
+  const real = vendasMes(M);
+  const lyLbl = mesLabel(mAdd(M, -12));
+  const per = ms => ms.length ? `${mesLabel(ms[0])} a ${mesLabel(ms[ms.length - 1])}` : '—';
+  const total = () => sg.rows.reduce((s, r) => s + (+metas[r.vc] || 0), 0);
+  const totSug = sg.rows.reduce((s, r) => s + r.sug, 0), totLy = sg.rows.reduce((s, r) => s + r.lyV, 0);
+  const par = (k, l, help) => `<div><label class="f">${l}</label><input class="i" type="number" step="1" data-mp="${k}" value="${esc(S.metas.params?.[k] ?? META_DEF[k])}" style="width:110px"><div class="help">${help}</div></div>`;
+  $('#main').innerHTML = `
+    <div class="card"><div class="card-head"><div><h2>🎯 Metas por vendedor</h2><p class="sub">Só administradores veem esta tela. As metas salvas aparecem para todos no <b>Painel</b>, com o quanto cada vendedor já vendeu no mês e quanto falta.</p></div>
+      <div class="toolbar" style="margin:0"><label class="f" style="margin:0">Mês</label><select class="i" id="mt-mes" style="width:auto">${opcoes.map(m => `<option value="${m}" ${m === M ? 'selected' : ''}>${mesLabel(m)}${S.metas.meses[m] && Object.values(S.metas.meses[m]).some(v => v > 0) ? ' ✓' : ''}</option>`).join('')}</select></div></div>
+      <div class="grid g4" style="margin-top:6px">
+        <div class="fact"><div class="lbl">Vendas em ${esc(lyLbl)}</div><div class="val num">${sg.ly ? fmtBRL(totLy) : '—'}</div><div class="ccode">mesmo mês do ano anterior</div></div>
+        <div class="fact"><div class="lbl">Soma das sugestões</div><div class="val num">${fmtBRL(totSug)}</div><div>${sg.ly && totLy ? deltaHTML(totSug, totLy) + ' <span class="ccode">vs ano anterior</span>' : ''}</div></div>
+        <div class="fact" style="border-color:var(--s1)"><div class="lbl">Meta da equipe</div><div class="val num" id="mt-total" style="color:var(--s1)">${fmtBRL(total())}</div><div id="mt-total-d">${sg.ly && totLy && total() ? deltaHTML(total(), totLy) + ' <span class="ccode">vs ano anterior</span>' : ''}</div></div>
+        <div class="fact"><div class="lbl">Sazonalidade da empresa</div><div class="val num">${fmtN((sg.saz - 1) * 100, 1)}%</div><div class="ccode">${esc(lyLbl)} contra a média de ${per(sg.ult3.map(m => mAdd(m, -12)))}</div></div>
+      </div></div>
+    <div class="card" style="margin-top:14px">
+      <div class="toolbar"><button class="btn" id="mt-usar">Usar sugestão nas metas em branco</button><button class="btn" id="mt-todas">Usar sugestão em todas</button><span class="help">Arredondada para R$ 1.000. Você pode ajustar cada meta à mão.</span>
+        <span style="flex:1"></span><span class="help" id="mt-msg">${S.metasSujo ? 'Alterações não salvas' : S.metasMeta ? `Salvo em ${new Date(S.metasMeta.enviadoEm).toLocaleString('pt-BR')}` : 'Ainda não salvo'}</span><button class="btn primary" id="mt-salvar" ${S.metasSujo ? '' : 'disabled'}>Salvar metas</button></div>
+      ${sg.rows.length ? `<div class="tbl-wrap"><table class="t"><thead><tr><th>Vendedor</th><th class="r">${esc(lyLbl)}</th><th class="r">Crescimento<div class="ccode">${per(sg.ult6)} vs ano anterior</div></th><th class="r">Média recente<div class="ccode">${per(sg.ult3)}</div></th><th class="r">Sugestão</th><th class="r">Meta</th><th class="r">vs ${esc(lyLbl)}</th>${real ? '<th class="r">Realizado</th>' : ''}</tr></thead><tbody>
+      ${sg.rows.map(r => `<tr><td><b>${esc(r.nome)}</b></td><td class="r num">${r.lyV ? fmtBRL(r.lyV) : '<span class="ccode">sem venda</span>'}</td>
+        <td class="r num">${r.cresc == null ? '<span class="ccode">sem histórico</span>' : `${deltaHTML(1 + r.cresc, 1)}${r.crescUsado !== r.cresc ? `<div class="ccode">usado ${r.crescUsado >= 0 ? '+' : ''}${fmtN(r.crescUsado * 100, 0)}% (limite)</div>` : ''}`}</td>
+        <td class="r num">${fmtBRL(r.media3)}</td><td class="r num"><button class="link" data-sug="${esc(r.vc)}" title="Usar a sugestão">${fmtBRL(r.sug)}</button></td>
+        <td class="r"><input class="i num" data-meta="${esc(r.vc)}" inputmode="numeric" value="${metas[r.vc] ? fmtN(metas[r.vc]) : ''}" placeholder="${fmtN(r.sug)}" style="width:130px;text-align:right"></td>
+        <td class="r num" data-dly="${esc(r.vc)}">${r.lyV && metas[r.vc] ? deltaHTML(metas[r.vc], r.lyV) : '—'}</td>${real ? `<td class="r num">${fmtBRL(real.t.get(r.vc) || 0)}</td>` : ''}</tr>`).join('')}
+      </tbody><tfoot><tr><td>Total</td><td class="r num">${fmtBRL(totLy)}</td><td></td><td class="r num">${fmtBRL(sg.rows.reduce((s, r) => s + r.media3, 0))}</td><td class="r num">${fmtBRL(totSug)}</td><td class="r num" id="mt-total2">${fmtBRL(total())}</td><td></td>${real ? `<td class="r num">${fmtBRL(real.tot)}</td>` : ''}</tr></tfoot></table></div>` : '<div class="empty">Nenhum vendedor com vendas nos últimos meses.</div>'}
+      <p class="help" style="margin:12px 0 0">Como a sugestão é calculada: média de duas contas. <b>(1)</b> venda de ${esc(lyLbl)} × (1 + crescimento do vendedor), com o crescimento limitado entre ${fmtN(metaParam('piso'))}% e +${fmtN(metaParam('cap'))}%. <b>(2)</b> média recente × sazonalidade da empresa. Vendedor sem histórico no ano anterior usa só a conta (2). ${metaParam('desafio') ? `Sobre o resultado entra um desafio de ${fmtN(metaParam('desafio'))}%.` : ''}</p>
+    </div>
+    <div class="card" style="margin-top:14px"><h2>Parâmetros da sugestão</h2><div class="toolbar" style="align-items:flex-start;gap:18px">
+      ${par('cap', 'Crescimento máximo (%)', 'Evita metas fora da realidade para quem cresceu muito.')}
+      ${par('piso', 'Crescimento mínimo (%)', 'Para quem caiu: a meta não cai mais que isso.')}
+      ${par('desafio', 'Desafio adicional (%)', 'Somado à sugestão de todos.')}
+    </div></div>`;
+  const sujo = () => { S.metasSujo = true; $('#mt-salvar').disabled = false; $('#mt-msg').textContent = 'Alterações não salvas'; };
+  const re = () => { const y = window.scrollY, foco = document.activeElement?.dataset?.mp; renderMetas(); window.scrollTo(0, y); if (foco) $(`[data-mp="${foco}"]`)?.focus(); };
+  const lerNum = s => { const v = parseFloat(String(s).replace(/\./g, '').replace(',', '.').replace(/[^\d.]/g, '')); return isNaN(v) ? 0 : Math.round(v); };
+  const atualizarTotais = () => { const t = total(); $('#mt-total').textContent = fmtBRL(t); $('#mt-total2').textContent = fmtBRL(t); if (totLy) $('#mt-total-d').innerHTML = t ? deltaHTML(t, totLy) + ' <span class="ccode">vs ano anterior</span>' : ''; };
+  $('#mt-mes').onchange = e => { S.metaMes = e.target.value; re(); };
+  // metas: guardam ao digitar, sem redesenhar a tabela
+  $$('[data-meta]').forEach(i => {
+    i.oninput = () => { const vc = i.dataset.meta, v = lerNum(i.value); if (v) metas[vc] = v; else delete metas[vc]; const r = sg.rows.find(x => x.vc === vc), c = $(`[data-dly="${CSS.escape(vc)}"]`); if (c) c.innerHTML = r?.lyV && v ? deltaHTML(v, r.lyV) : '—'; atualizarTotais(); sujo(); };
+    i.onblur = () => { const v = metas[i.dataset.meta]; i.value = v ? fmtN(v) : ''; };
+  });
+  $$('[data-sug]').forEach(b => b.onclick = () => { const r = sg.rows.find(x => x.vc === b.dataset.sug); if (r?.sug) { metas[r.vc] = r.sug; S.metasSujo = true; re(); } });
+  $('#mt-usar').onclick = () => { sg.rows.forEach(r => { if (!metas[r.vc] && r.sug) metas[r.vc] = r.sug; }); S.metasSujo = true; re(); };
+  $('#mt-todas').onclick = () => { sg.rows.forEach(r => { if (r.sug) metas[r.vc] = r.sug; }); S.metasSujo = true; re(); };
+  $$('[data-mp]').forEach(i => i.onchange = () => { S.metas.params = {...(S.metas.params || {}), [i.dataset.mp]: i.value === '' ? META_DEF[i.dataset.mp] : +i.value}; S.metasSujo = true; re(); });
+  $('#mt-salvar').onclick = async () => {
+    const b = $('#mt-salvar'); b.disabled = true; $('#mt-msg').textContent = 'Salvando…';
+    for (const m in S.metas.meses) if (!Object.values(S.metas.meses[m]).some(v => v > 0)) delete S.metas.meses[m];
+    const meta = {tipo: 'metas', enviadoPor: S.email, enviadoEm: new Date().toISOString()};
+    try { await S.store.saveArquivo('METAS', meta, S.metas); S.metasMeta = meta; S.metasSujo = false; toast('Metas salvas. Já aparecem no Painel para todos.'); re(); }
+    catch (e) { $('#mt-msg').textContent = erroFirebase(e); b.disabled = false; }
+  };
+}
+
 /* ---------------- COMPRAS (admin) ---------------- */
 // Cruza o Relatório de Análise de Estoque (quantidade e custo) com as vendas carregadas.
 const CMP_DEF = {base: 4, seguranca: 7, alvo: 45, prazoPadrao: 7, ajuste: 0};
@@ -2017,6 +2164,8 @@ async function carregarDados(){
   S.estoqueMeta = arqs.find(a => a.tipo === 'estoque') || null;
   S.calMeta = arqs.find(a => a.tipo === 'calendario') || null;
   S.cmpCfgMeta = arqs.find(a => a.tipo === 'compras_cfg') || null;
+  S.metasMeta = arqs.find(a => a.tipo === 'metas') || null;
+  if (S.metasMeta) { try { const c = await S.store.getPayload(S.metasMeta.id); S.metas = {meses: c.meses || {}, params: {...META_DEF, ...(c.params || {})}}; } catch {} }
   S.arquivos = arqs.filter(a => a.tipo === 'mensal' || a.tipo === 'semanal'); S.status = status;
   if (S.cmpCfgMeta) { try { const c = await S.store.getPayload(S.cmpCfgMeta.id); S.cmpCfg = cfgComprasDe(c); } catch {} }
   if (S.calMeta) { try { const c = await S.store.getPayload(S.calMeta.id); S.cal = {folgas: c.folgas || {}, trabalhados: c.trabalhados || {}}; } catch { S.cal = {folgas: {}, trabalhados: {}}; } }
@@ -2040,7 +2189,7 @@ async function entrou(){
   $('#u-role').innerHTML = (S.store.demo ? '<span class="pill demo">Demonstração</span> ' : '') + (isAdmin() ? '<span class="pill admin">Administrador</span>' : '<span class="pill view">Visualizador</span>');
   $$('#tabs .adm').forEach(b => b.classList.toggle('hidden', !isAdmin()));
   $('#demo-banner').classList.toggle('hidden', !S.store.demo);
-  if (!isAdmin() && (S.tab === 'arquivos' || S.tab === 'usuarios' || S.tab === 'compras')) S.tab = 'painel';
+  if (!isAdmin() && (S.tab === 'arquivos' || S.tab === 'usuarios' || S.tab === 'compras' || S.tab === 'metas')) S.tab = 'painel';
   try { await carregarDados(); } catch (e) { $('#main').innerHTML = `<div class="card"><div class="msg err">Não foi possível carregar os dados: ${esc(erroFirebase(e))}</div></div>`; return; }
   if (!S.meses.length && isAdmin()) S.tab = 'arquivos';
   render();
